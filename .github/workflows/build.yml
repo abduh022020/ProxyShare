@@ -19,3 +19,4 @@ jobs:
         with:
           name: ProxyShare-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          
