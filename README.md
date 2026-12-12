@@ -11,6 +11,3 @@ Server SOCKS5 di Android. Buka folder ini di Android Studio, lalu Build > Build 
 Centang "Izinkan perangkat lain", lalu set proxy SOCKS5 ke IP HP:1080 di perangkat lain.
 Jangan aktifkan ini di jaringan publik (proxy tanpa password = open proxy).
 
-## Build tanpa Android Studio
-Upload isi folder ini ke repo GitHub (termasuk folder .github). Buka tab Actions > Build APK > Run workflow.
-Setelah selesai, unduh APK dari bagian Artifacts, lalu pasang di HP.
