@@ -1,13 +1,24 @@
 # ProxyShare
-Server SOCKS5 di Android. Buka folder ini di Android Studio, lalu Build > Build APK.
 
-## Pemakaian lewat USB (tanpa Wi-Fi/hotspot)
-1. Aktifkan USB debugging di HP, colok ke PC.
-2. Di aplikasi: biarkan centang "Izinkan perangkat lain" KOSONG, tekan Mulai proxy (port 1080).
-3. Di PC: `adb forward tcp:1080 tcp:1080`
-4. Set proxy SOCKS5 127.0.0.1:1080 di browser/aplikasi (atau pakai Proxifier / tun2socks untuk seluruh sistem).
+Satu port melayani SOCKS5 (TCP + UDP) dan HTTP/HTTPS proxy. Koneksi keluar selalu dibuat oleh HP.
 
-## Pemakaian lewat Wi-Fi
-Centang "Izinkan perangkat lain", lalu set proxy SOCKS5 ke IP HP:1080 di perangkat lain.
-Jangan aktifkan ini di jaringan publik (proxy tanpa password = open proxy).
+## Fitur
+- SOCKS5: CONNECT dan UDP ASSOCIATE (DNS, game, VoIP bila aplikasinya mendukung SOCKS5 UDP)
+- HTTP/HTTPS proxy (otomatis terdeteksi di port yang sama)
+- Login username/password opsional (SOCKS5 RFC1929 dan HTTP Basic)
+- Paksa lewat data seluler walau HP sedang tersambung Wi-Fi
+- Mode root: set TTL/HL 64 untuk hotspot bawaan Android (butuh kernel yang mendukung target TTL)
+- Foreground service + wake lock + Wi-Fi lock, tombol Stop di notifikasi, statistik trafik
+- Skrip Windows (folder pc) untuk menyalakan proxy seluruh sistem lewat USB
 
+## Pemakaian lewat USB
+1. Aktifkan USB debugging, colok ke PC, pasang platform-tools (adb).
+2. Di aplikasi, kosongkan centang "Izinkan perangkat lain", tekan Mulai proxy.
+3. Di PC jalankan pc/connect.bat (adb forward + proxy sistem Windows).
+   Aplikasi yang tidak mengikuti proxy sistem: pakai Proxifier atau tun2socks ke socks5://127.0.0.1:1080.
+
+## Pemakaian lewat Wi-Fi / hotspot
+Centang "Izinkan perangkat lain", lalu set proxy ke IP HP:port. Sangat disarankan isi password.
+
+## Build tanpa Android Studio
+Upload folder ini ke GitHub (termasuk .github), lalu Actions > Build APK > Run workflow.

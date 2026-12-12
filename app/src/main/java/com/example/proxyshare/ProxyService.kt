@@ -1,19 +1,21 @@
 package com.example.proxyshare
 
-import android.app.*
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
-import java.io.InputStream
-import java.io.OutputStream
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.concurrent.Executors
+import android.os.PowerManager
 
-/** Server SOCKS5 (hanya perintah CONNECT). Koneksi keluar dibuat oleh HP itu sendiri. */
 class ProxyService : Service() {
 
     companion object {
@@ -21,24 +23,94 @@ class ProxyService : Service() {
         const val ACTION_STOP = "stop"
         const val EXTRA_PORT = "port"
         const val EXTRA_ALL = "all"
+        const val EXTRA_USER = "user"
+        const val EXTRA_PASS = "pass"
+        const val EXTRA_CELL = "cell"
+        const val EXTRA_TTL = "ttl"
         @Volatile var running = false
+        @Volatile var lastError: String? = null
+
+        private const val TTL_ADD =
+            "iptables -t mangle -C POSTROUTING -j TTL --ttl-set 64 2>/dev/null || iptables -t mangle -A POSTROUTING -j TTL --ttl-set 64; " +
+            "ip6tables -t mangle -C POSTROUTING -j HL --hl-set 64 2>/dev/null || ip6tables -t mangle -A POSTROUTING -j HL --hl-set 64"
+        private const val TTL_DEL =
+            "iptables -t mangle -D POSTROUTING -j TTL --ttl-set 64; ip6tables -t mangle -D POSTROUTING -j HL --hl-set 64"
     }
 
-    private var server: ServerSocket? = null
-    private val pool = Executors.newCachedThreadPool()
+    private var server: ProxyServer? = null
+    @Volatile private var cellNet: Network? = null
+    private var cb: ConnectivityManager.NetworkCallback? = null
+    private var wl: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var ttlOn = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopServer(); stopForeground(true); stopSelf()
+        if (intent == null || intent.action == ACTION_STOP) {
+            shutdown()
             return START_NOT_STICKY
         }
-        val port = intent?.getIntExtra(EXTRA_PORT, 1080) ?: 1080
-        val all = intent?.getBooleanExtra(EXTRA_ALL, false) ?: false
+        cleanup()
+        val port = intent.getIntExtra(EXTRA_PORT, 1080)
+        val cfg = ProxyConfig(
+            port,
+            intent.getBooleanExtra(EXTRA_ALL, false),
+            intent.getStringExtra(EXTRA_USER) ?: "",
+            intent.getStringExtra(EXTRA_PASS) ?: ""
+        )
+        val forceCell = intent.getBooleanExtra(EXTRA_CELL, false)
+        val rootTtl = intent.getBooleanExtra(EXTRA_TTL, false)
+
         startForeground(1, buildNotification(port))
-        startServer(port, all)
-        return START_STICKY
+        Stats.reset()
+
+        try {
+            if (forceCell) requestCellular()
+            val s = ProxyServer(cfg) { cellNet }
+            s.start()
+            server = s
+            running = true
+            lastError = null
+        } catch (e: Exception) {
+            lastError = e.message ?: e.toString()
+            shutdown()
+            return START_NOT_STICKY
+        }
+
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "proxyshare:cpu").also { it.acquire() }
+        @Suppress("DEPRECATION")
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "proxyshare:wifi")
+            .also { it.acquire() }
+
+        if (rootTtl) {
+            ttlOn = true
+            Thread { su(TTL_ADD) }.start()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun requestCellular() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val req = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .build()
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) { cellNet = network }
+            override fun onLost(network: Network) { if (cellNet == network) cellNet = null }
+        }
+        cb = callback
+        cm.requestNetwork(req, callback)
+    }
+
+    private fun su(cmd: String) {
+        try {
+            Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor()
+        } catch (_: Exception) {
+        }
     }
 
     private fun buildNotification(port: Int): Notification {
@@ -48,118 +120,49 @@ class ProxyService : Service() {
                 NotificationChannel("proxy", "Proxy", NotificationManager.IMPORTANCE_LOW)
             )
         }
+        val stopPi = PendingIntent.getService(
+            this, 0,
+            Intent(this, ProxyService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, "proxy")
         else Notification.Builder(this)
+        @Suppress("DEPRECATION")
         return b.setContentTitle("ProxyShare aktif")
-            .setContentText("SOCKS5 berjalan di port $port")
+            .setContentText("SOCKS5 + HTTP proxy di port $port")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopPi)
             .setOngoing(true)
             .build()
     }
 
-    private fun startServer(port: Int, all: Boolean) {
-        stopServer()
-        pool.execute {
-            try {
-                val addr = if (all) InetAddress.getByName("0.0.0.0")
-                else InetAddress.getByName("127.0.0.1")
-                val ss = ServerSocket()
-                ss.reuseAddress = true
-                ss.bind(InetSocketAddress(addr, port))
-                server = ss
-                running = true
-                while (!ss.isClosed) {
-                    val c = ss.accept()
-                    pool.execute { handle(c) }
-                }
-            } catch (_: Exception) {
-            } finally {
-                running = false
-            }
-        }
-    }
-
-    private fun stopServer() {
-        try { server?.close() } catch (_: Exception) {}
+    private fun cleanup() {
+        try { server?.stop() } catch (_: Exception) {}
         server = null
+        cb?.let {
+            try {
+                (getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager)
+                    .unregisterNetworkCallback(it)
+            } catch (_: Exception) {}
+        }
+        cb = null
+        cellNet = null
+        try { wl?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        try { wifiLock?.let { if (it.isHeld) it.release() } } catch (_: Exception) {}
+        wl = null
+        wifiLock = null
+        if (ttlOn) { ttlOn = false; Thread { su(TTL_DEL) }.start() }
         running = false
     }
 
+    private fun shutdown() {
+        cleanup()
+        stopForeground(true)
+        stopSelf()
+    }
+
     override fun onDestroy() {
-        stopServer()
-        pool.shutdownNow()
+        cleanup()
         super.onDestroy()
-    }
-
-    private fun readFully(i: InputStream, n: Int): ByteArray {
-        val buf = ByteArray(n)
-        var off = 0
-        while (off < n) {
-            val r = i.read(buf, off, n - off)
-            if (r < 0) throw java.io.IOException("EOF")
-            off += r
-        }
-        return buf
-    }
-
-    private fun handle(client: Socket) {
-        var remote: Socket? = null
-        try {
-            client.soTimeout = 15000
-            val cin = client.getInputStream()
-            val cout = client.getOutputStream()
-
-            // Handshake
-            val head = readFully(cin, 2)
-            if (head[0].toInt() != 5) return
-            readFully(cin, head[1].toInt() and 0xFF)
-            cout.write(byteArrayOf(5, 0)); cout.flush()
-
-            // Request
-            val req = readFully(cin, 4)
-            if (req[0].toInt() != 5 || req[1].toInt() != 1) {
-                cout.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0)); return
-            }
-            val host = when (req[3].toInt()) {
-                1 -> InetAddress.getByAddress(readFully(cin, 4)).hostAddress
-                3 -> String(readFully(cin, readFully(cin, 1)[0].toInt() and 0xFF))
-                4 -> InetAddress.getByAddress(readFully(cin, 16)).hostAddress
-                else -> { cout.write(byteArrayOf(5, 8, 0, 1, 0, 0, 0, 0, 0, 0)); return }
-            }
-            val pb = readFully(cin, 2)
-            val port = ((pb[0].toInt() and 0xFF) shl 8) or (pb[1].toInt() and 0xFF)
-
-            try {
-                remote = Socket()
-                remote.connect(InetSocketAddress(host, port), 10000)
-            } catch (e: Exception) {
-                cout.write(byteArrayOf(5, 4, 0, 1, 0, 0, 0, 0, 0, 0)); return
-            }
-            cout.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)); cout.flush()
-            client.soTimeout = 0
-
-            val r = remote
-            pool.execute { pipe(r.getInputStream(), cout, client, r) }
-            pipe(cin, r.getOutputStream(), client, r)
-        } catch (_: Exception) {
-        } finally {
-            try { client.close() } catch (_: Exception) {}
-            try { remote?.close() } catch (_: Exception) {}
-        }
-    }
-
-    private fun pipe(i: InputStream, o: OutputStream, a: Socket, b: Socket) {
-        val buf = ByteArray(16384)
-        try {
-            while (true) {
-                val n = i.read(buf)
-                if (n < 0) break
-                o.write(buf, 0, n); o.flush()
-            }
-        } catch (_: Exception) {
-        } finally {
-            try { a.close() } catch (_: Exception) {}
-            try { b.close() } catch (_: Exception) {}
-        }
     }
 }
