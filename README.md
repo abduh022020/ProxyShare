@@ -22,3 +22,19 @@ Centang "Izinkan perangkat lain", lalu set proxy ke IP HP:port. Sangat disaranka
 
 ## Build tanpa Android Studio
 Upload folder ini ke GitHub (termasuk .github), lalu Actions > Build APK > Run workflow.
+
+## Fitur tambahan (implementasi sendiri, dibangun dari API resmi Android)
+
+- **WiFi Direct hotspot** (WifiDirectService): membuat grup P2P (DIRECT-xx), lalu perangkat lain
+  memakai IP HP sebagai proxy HTTP/SOCKS seperti mode Wi-Fi biasa.
+- **Bluetooth share** (BluetoothShareService): server RFCOMM yang meneruskan data ke proxy lokal —
+  proxy lewat Bluetooth, bukan jaringan IP penuh (profil PAN tidak tersedia untuk aplikasi pihak ketiga).
+- **Mode klien VPN** (ClientVpnService): kerangka kerja VpnService resmi Android untuk memakai
+  internet HP lain lewat SOCKS5. Catatan: stack penerjemah paket IP↔TCP (tun2socks) penuh belum
+  disertakan — baru kerangka dan uji koneksi awal. Untuk semua trafik HP benar-benar lewat tunnel,
+  dibutuhkan implementasi parsing TCP/UDP userspace tambahan.
+- **PacServer**: menyajikan proxy.pac agar komputer otomatis memakai proxy ProxyShare.
+
+Catatan jujur: tanpa root, Android tidak mengizinkan aplikasi pihak ketiga melakukan IP forwarding/NAT
+sungguhan. Semua mode di atas bekerja pada level proxy aplikasi (HTTP/SOCKS), bukan tethering
+jaringan penuh seperti hotspot bawaan sistem.
